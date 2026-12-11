@@ -1,0 +1,131 @@
+===============================================================================
+NewsPulse AI: Market Sentiment & Volatility Forecaster
+Power BI DAX Measures & 3-Page Executive Report Specification
+===============================================================================
+
+-------------------------------------------------------------------------------
+1. CORE REQUIRED DAX MEASURES (Table: volatility_forecasts / stock_prices)
+-------------------------------------------------------------------------------
+
+High Volatility Alert Rate =
+VAR TotalForecasts = COUNTROWS('volatility_forecasts')
+VAR HighExtremeCount =
+    CALCULATE(
+        COUNTROWS('volatility_forecasts'),
+        'volatility_forecasts'[risk_tier] IN {"HIGH", "EXTREME"}
+    )
+RETURN
+    DIVIDE(HighExtremeCount, TotalForecasts, 0)
+
+
+Net Market Sentiment Index =
+AVERAGE('volatility_forecasts'[net_sentiment])
+
+
+Extreme Risk Ticker Count =
+CALCULATE(
+    DISTINCTCOUNT('volatility_forecasts'[ticker]),
+    'volatility_forecasts'[risk_tier] = "EXTREME"
+)
+
+
+Avg Intraday Spread % =
+AVERAGEX(
+    'stock_prices',
+    DIVIDE(
+        'stock_prices'[high_price] - 'stock_prices'[low_price],
+        'stock_prices'[open_price],
+        0
+    ) * 100
+)
+
+
+-------------------------------------------------------------------------------
+2. SUPPORTING QUANTITATIVE DAX MEASURES
+-------------------------------------------------------------------------------
+
+Avg Volatility Spike Probability =
+AVERAGE('volatility_forecasts'[spike_probability])
+
+Avg LSTM Sequence Signal =
+AVERAGE('volatility_forecasts'[lstm_volatility_signal])
+
+Bearish News Ratio =
+DIVIDE(
+    CALCULATE(
+        COUNTROWS('news_headlines'),
+        'news_headlines'[net_sentiment] < -0.15
+    ),
+    COUNTROWS('news_headlines'),
+    0
+)
+
+Model Spike Hit Rate =
+VAR TruePositives =
+    CALCULATE(
+        COUNTROWS('volatility_forecasts'),
+        'volatility_forecasts'[predicted_spike] = 1,
+        'volatility_forecasts'[actual_spike] = 1
+    )
+VAR PredictedPositives =
+    CALCULATE(
+        COUNTROWS('volatility_forecasts'),
+        'volatility_forecasts'[predicted_spike] = 1
+    )
+RETURN
+    DIVIDE(TruePositives, PredictedPositives, 0)
+
+
+-------------------------------------------------------------------------------
+3. DATA MODEL RELATIONSHIPS IN POWER BI DESKTOP
+-------------------------------------------------------------------------------
+1. Connect via MySQL Connector (Server: localhost:3306, Database: newspulse_db).
+2. Import tables:
+   - `stock_prices`
+   - `news_headlines`
+   - `volatility_forecasts`
+   - `vw_market_feature_mart`
+3. Create a dedicated Calendar / Date Dimension (`DimDate`) linked 1:* to
+   `stock_prices[trade_date]` and `volatility_forecasts[trade_date]`.
+4. Create a Ticker Dimension (`DimTicker = DISTINCT(stock_prices[ticker])`)
+   linked 1:* to `stock_prices[ticker]`, `news_headlines[ticker]`, and
+   `volatility_forecasts[ticker]`.
+
+
+-------------------------------------------------------------------------------
+4. 3-PAGE POWER BI EXECUTIVE DASHBOARD LAYOUT
+-------------------------------------------------------------------------------
+
+PAGE 1: Executive Market Risk Pulse
+- Top KPI Ribbon (4 Cards):
+  1. [High Volatility Alert Rate] (Format: 0.0%)
+  2. [Net Market Sentiment Index] (Format: +0.000;-0.000;0.000)
+  3. [Extreme Risk Ticker Count] (Whole Number)
+  4. [Avg Intraday Spread %] (Format: 0.00%)
+- Main Visuals:
+  - Line & Clustered Column Chart: Daily Avg Spike Probability (Line) vs
+    Daily Alert Count (Columns) over `DimDate[Date]`.
+  - Donut Chart: Forecast Distribution by `volatility_forecasts[risk_tier]`
+    (Color mapping: LOW=#10B981, MODERATE=#F59E0B, HIGH=#F97316, EXTREME=#EF4444).
+  - Horizontal Bar Chart: Top 10 Tickers by [Avg Volatility Spike Probability].
+- Slicers: `DimDate[Date]`, `DimTicker[ticker]`, `volatility_forecasts[risk_tier]`.
+
+PAGE 2: Ticker & Price Microstructure Drilldown
+- Main Visuals:
+  - Multi-Ticker Matrix Table: `ticker`, [Avg Intraday Spread %],
+    [Avg Volatility Spike Probability], [Avg LSTM Sequence Signal],
+    [Extreme Risk Ticker Count], [Model Spike Hit Rate].
+  - Dual-Axis Line Chart: `stock_prices[close_price]` vs
+    `volatility_forecasts[rolling_vol_7d]` filtered by single ticker.
+  - Scatter Plot: `volatility_forecasts[net_sentiment]` (X-axis) vs
+    `volatility_forecasts[spike_probability]` (Y-axis), sized by
+    `stock_prices[volume]`, colored by `risk_tier`.
+
+PAGE 3: FinBERT NLP & GenAI Alert Command Log
+- Main Visuals:
+  - Clustered Bar Chart: News Count & [Avg Volatility Spike Probability] by
+    `news_headlines[lda_topic_label]`.
+  - Stacked Area Chart: Daily `finbert_pos_prob` vs `finbert_neg_prob` trend.
+  - Interactive Alert Table: `trade_date`, `ticker`, `risk_tier`,
+    `spike_probability`, `headline`, `top_shap_drivers`, `genai_risk_briefing`
+    (filtered to `risk_tier IN {"HIGH", "EXTREME"}`).

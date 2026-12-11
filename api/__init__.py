@@ -1,0 +1,1 @@
+"""NewsPulse AI FastAPI package."""

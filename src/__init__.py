@@ -1,0 +1,1 @@
+"""NewsPulse AI core package."""

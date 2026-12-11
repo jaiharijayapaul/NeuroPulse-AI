@@ -1,0 +1,272 @@
+"""XGBoost & LightGBM Volatility Ensemble, SMOTE Balancing, and SHAP Attribution."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Tuple
+
+import joblib
+import numpy as np
+import pandas as pd
+import shap
+from imblearn.over_sampling import SMOTE
+from lightgbm import LGBMClassifier
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sqlalchemy import text
+from xgboost import XGBClassifier
+
+from src.config import (
+    FEATURE_COLUMNS,
+    FEATURE_COLUMNS_PATH,
+    LGB_MODEL_PATH,
+    LSTM_SIGNALS_PATH,
+    METRICS_PATH,
+    RANDOM_STATE,
+    XGB_MODEL_PATH,
+    classify_risk_tier,
+    get_engine,
+    get_logger,
+)
+
+logger = get_logger(__name__)
+
+
+def _normalize_shap_array(shap_values: Any) -> np.ndarray:
+    """Normalize SHAP TreeExplainer outputs across SHAP versions into 2D (N, F)."""
+    if isinstance(shap_values, list):
+        arr = np.asarray(shap_values[-1], dtype=float)
+    else:
+        arr = np.asarray(shap_values, dtype=float)
+    if arr.ndim == 3:
+        # Shape (N, F, 2) -> positive class index 1
+        arr = arr[:, :, -1]
+    return arr
+
+
+def extract_top_shap_drivers(
+    shap_row: np.ndarray,
+    feature_row: np.ndarray,
+    feature_names: List[str],
+    top_k: int = 3,
+) -> List[Dict[str, Any]]:
+    """Extract top-k feature contributions sorted by absolute SHAP magnitude."""
+    abs_order = np.argsort(np.abs(shap_row))[::-1][:top_k]
+    drivers: List[Dict[str, Any]] = []
+    for idx in abs_order:
+        s_val = float(shap_row[idx])
+        f_val = float(feature_row[idx])
+        drivers.append(
+            {
+                "feature": feature_names[idx],
+                "value": round(f_val, 4),
+                "shap_value": round(s_val, 4),
+                "impact": "increases_risk" if s_val >= 0 else "decreases_risk",
+            }
+        )
+    return drivers
+
+
+def _evaluate_classifier(
+    name: str, model: Any, X_test: pd.DataFrame, y_test: np.ndarray
+) -> Dict[str, Any]:
+    """Compute ROC-AUC, PR-AUC, F1, Precision, Recall, Accuracy, and Confusion Matrix."""
+    probs = model.predict_proba(X_test)[:, 1]
+    preds = (probs >= 0.50).astype(int)
+    cm = confusion_matrix(y_test, preds, labels=[0, 1])
+    return {
+        "model": name,
+        "roc_auc": round(float(roc_auc_score(y_test, probs)), 4),
+        "pr_auc": round(float(average_precision_score(y_test, probs)), 4),
+        "f1_score": round(float(f1_score(y_test, preds, zero_division=0)), 4),
+        "precision": round(float(precision_score(y_test, preds, zero_division=0)), 4),
+        "recall": round(float(recall_score(y_test, preds, zero_division=0)), 4),
+        "accuracy": round(float(accuracy_score(y_test, preds)), 4),
+        "confusion_matrix": cm.tolist(),
+    }
+
+
+def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Merge SQL features + NLP + LSTM, train/compare XGBoost & LightGBM, compute SHAP."""
+    if not LSTM_SIGNALS_PATH.exists():
+        raise FileNotFoundError(
+            f"LSTM signals missing at {LSTM_SIGNALS_PATH}. Run lstm_volatility.py first."
+        )
+
+    engine = get_engine(include_db=True)
+    try:
+        mart_df = pd.read_sql(
+            text(
+                """
+                SELECT
+                    ticker, trade_date, open_price, high_price, low_price, close_price, volume,
+                    daily_return_pct, intraday_spread_pct, rolling_vol_7d, rolling_return_7d,
+                    volume_ratio, is_volatility_spike, headline_id, headline, lda_topic,
+                    lda_topic_label, finbert_neg_prob, finbert_pos_prob, net_sentiment
+                FROM vw_market_feature_mart
+                WHERE headline_id IS NOT NULL
+                  AND is_volatility_spike IS NOT NULL
+                ORDER BY trade_date, ticker
+                """
+            ),
+            engine,
+        )
+    finally:
+        engine.dispose()
+
+    if mart_df.empty:
+        raise ValueError("No headline-aligned training rows returned from vw_market_feature_mart.")
+
+    mart_df["trade_date"] = pd.to_datetime(mart_df["trade_date"]).dt.strftime("%Y-%m-%d")
+    lstm_df = pd.read_csv(LSTM_SIGNALS_PATH)
+    lstm_df["trade_date"] = pd.to_datetime(lstm_df["trade_date"]).dt.strftime("%Y-%m-%d")
+
+    merged = mart_df.merge(lstm_df, on=["ticker", "trade_date"], how="left")
+    merged["lstm_volatility_signal"] = merged["lstm_volatility_signal"].fillna(0.5)
+    for col in FEATURE_COLUMNS:
+        merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(0.0)
+    merged["is_volatility_spike"] = merged["is_volatility_spike"].astype(int)
+
+    merged = merged.sort_values(["trade_date", "ticker"]).reset_index(drop=True)
+
+    # Chronological 80/20 split to mirror forward out-of-sample forecasting
+    unique_dates = sorted(merged["trade_date"].unique())
+    split_idx = max(1, int(len(unique_dates) * 0.80))
+    cutoff_date = unique_dates[split_idx - 1]
+    train_mask = merged["trade_date"] <= cutoff_date
+    test_mask = ~train_mask
+
+    X_all = merged[FEATURE_COLUMNS].astype(float)
+    y_all = merged["is_volatility_spike"].to_numpy()
+
+    X_train, y_train = X_all.loc[train_mask], y_all[train_mask]
+    X_test, y_test = X_all.loc[test_mask], y_all[test_mask]
+
+    # Balance ONLY training set using SMOTE
+    pre_pos = int((y_train == 1).sum())
+    pre_neg = int((y_train == 0).sum())
+    if pre_pos >= 6 and pre_neg >= 6:
+        smote = SMOTE(random_state=RANDOM_STATE)
+        X_train_bal, y_train_bal = smote.fit_resample(X_train, y_train)
+        X_train_bal = pd.DataFrame(X_train_bal, columns=FEATURE_COLUMNS)
+    else:
+        X_train_bal, y_train_bal = X_train, y_train
+
+    logger.info(
+        "Training set before SMOTE: %d rows (%d pos / %d neg); after SMOTE: %d rows (%d pos / %d neg).",
+        len(y_train),
+        pre_pos,
+        pre_neg,
+        len(y_train_bal),
+        int((y_train_bal == 1).sum()),
+        int((y_train_bal == 0).sum()),
+    )
+
+    xgb_model = XGBClassifier(
+        n_estimators=260,
+        max_depth=5,
+        learning_rate=0.05,
+        subsample=0.85,
+        colsample_bytree=0.85,
+        reg_lambda=1.5,
+        eval_metric="logloss",
+        random_state=RANDOM_STATE,
+        n_jobs=-1,
+    )
+    xgb_model.fit(X_train_bal, y_train_bal)
+
+    lgb_model = LGBMClassifier(
+        n_estimators=260,
+        max_depth=5,
+        learning_rate=0.05,
+        subsample=0.85,
+        colsample_bytree=0.85,
+        reg_lambda=1.5,
+        random_state=RANDOM_STATE,
+        n_jobs=-1,
+        verbose=-1,
+    )
+    lgb_model.fit(X_train_bal, y_train_bal)
+
+    xgb_metrics = _evaluate_classifier("XGBoost", xgb_model, X_test, y_test)
+    lgb_metrics = _evaluate_classifier("LightGBM", lgb_model, X_test, y_test)
+    logger.info("XGBoost Test Metrics: %s", xgb_metrics)
+    logger.info("LightGBM Test Metrics: %s", lgb_metrics)
+
+    # Persist primary XGBoost model, LightGBM comparator, and feature schema
+    joblib.dump(xgb_model, XGB_MODEL_PATH)
+    joblib.dump(lgb_model, LGB_MODEL_PATH)
+    FEATURE_COLUMNS_PATH.write_text(json.dumps(FEATURE_COLUMNS, indent=2), encoding="utf-8")
+
+    # SHAP TreeExplainer attribution across all scored rows
+    logger.info("Computing SHAP TreeExplainer attributions for %d records...", len(X_all))
+    explainer = shap.TreeExplainer(xgb_model)
+    raw_shap = explainer.shap_values(X_all)
+    shap_matrix = _normalize_shap_array(raw_shap)
+
+    mean_abs_shap = np.mean(np.abs(shap_matrix), axis=0)
+    global_importance = sorted(
+        [
+            {"feature": feat, "mean_abs_shap": round(float(val), 6)}
+            for feat, val in zip(FEATURE_COLUMNS, mean_abs_shap)
+        ],
+        key=lambda d: d["mean_abs_shap"],
+        reverse=True,
+    )
+
+    spike_probs = xgb_model.predict_proba(X_all)[:, 1]
+    X_np = X_all.to_numpy(dtype=float)
+
+    top_drivers_json: List[str] = []
+    for row_idx in range(len(merged)):
+        drivers = extract_top_shap_drivers(
+            shap_row=shap_matrix[row_idx],
+            feature_row=X_np[row_idx],
+            feature_names=FEATURE_COLUMNS,
+            top_k=3,
+        )
+        top_drivers_json.append(json.dumps(drivers))
+
+    scored_df = merged.copy()
+    scored_df["spike_probability"] = np.round(spike_probs, 6)
+    scored_df["predicted_spike"] = (spike_probs >= 0.50).astype(int)
+    scored_df["actual_spike"] = scored_df["is_volatility_spike"].astype(int)
+    scored_df["risk_tier"] = [classify_risk_tier(p) for p in spike_probs]
+    scored_df["top_shap_drivers"] = top_drivers_json
+    scored_df["model_name"] = "XGBoost"
+
+    metrics_payload: Dict[str, Any] = {
+        "primary_model": "XGBoost",
+        "models": {
+            "XGBoost": xgb_metrics,
+            "LightGBM": lgb_metrics,
+        },
+        "global_shap_importance": global_importance,
+        "dataset_summary": {
+            "total_scored_rows": int(len(scored_df)),
+            "train_rows_pre_smote": int(len(y_train)),
+            "train_rows_post_smote": int(len(y_train_bal)),
+            "test_rows": int(len(y_test)),
+            "test_positive_rate": round(float(y_test.mean()), 4),
+            "cutoff_date": cutoff_date,
+            "date_min": str(scored_df["trade_date"].min()),
+            "date_max": str(scored_df["trade_date"].max()),
+            "n_tickers": int(scored_df["ticker"].nunique()),
+            "risk_tier_counts": scored_df["risk_tier"].value_counts().to_dict(),
+        },
+    }
+    METRICS_PATH.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+    logger.info("Saved model artifacts and metrics to %s", METRICS_PATH)
+    return scored_df, metrics_payload
+
+
+if __name__ == "__main__":
+    preds_df, metrics = run_ml_pipeline()
+    logger.info("ML pipeline complete. Tier counts: %s", metrics["dataset_summary"]["risk_tier_counts"])

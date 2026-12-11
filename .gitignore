@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environment & secrets
+.env
+*.local
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+__MACOSX/
+.vscode/
+.idea/
+
+# Redundant raw archive (canonical inputs live in data/raw/)
+dataset/
+
+# Generated model artifacts & pipeline outputs
+data/processed/*
+!data/processed/.gitkeep
