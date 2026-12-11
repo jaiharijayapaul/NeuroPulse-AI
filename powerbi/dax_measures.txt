@@ -1,6 +1,6 @@
 ===============================================================================
 NewsPulse AI: Market Sentiment & Volatility Forecaster
-Power BI DAX Measures & 3-Page Executive Report Specification
+Power BI DAX Measures & 2-Page Executive Report Specification
 ===============================================================================
 
 -------------------------------------------------------------------------------
@@ -93,39 +93,40 @@ RETURN
 
 
 -------------------------------------------------------------------------------
-4. 3-PAGE POWER BI EXECUTIVE DASHBOARD LAYOUT
+4. 2-PAGE POWER BI EXECUTIVE DASHBOARD LAYOUT
 -------------------------------------------------------------------------------
 
-PAGE 1: Executive Market Risk Pulse
+PAGE 1: Executive Market Risk Pulse & Ticker Leaderboard
 - Top KPI Ribbon (4 Cards):
   1. [High Volatility Alert Rate] (Format: 0.0%)
   2. [Net Market Sentiment Index] (Format: +0.000;-0.000;0.000)
   3. [Extreme Risk Ticker Count] (Whole Number)
   4. [Avg Intraday Spread %] (Format: 0.00%)
+- Slicers (Top/Left Filter Rail):
+  - `DimDate[Date]` (Between / Relative Date)
+  - `DimTicker[ticker]` (Dropdown Multi-Select)
+  - `volatility_forecasts[risk_tier]` (Tile Slicer)
 - Main Visuals:
-  - Line & Clustered Column Chart: Daily Avg Spike Probability (Line) vs
-    Daily Alert Count (Columns) over `DimDate[Date]`.
+  - Line & Clustered Column Chart: Daily [Avg Volatility Spike Probability]
+    (Line) vs. Daily HIGH/EXTREME Alert Count (Columns) over `DimDate[Date]`.
   - Donut Chart: Forecast Distribution by `volatility_forecasts[risk_tier]`
     (Color mapping: LOW=#10B981, MODERATE=#F59E0B, HIGH=#F97316, EXTREME=#EF4444).
-  - Horizontal Bar Chart: Top 10 Tickers by [Avg Volatility Spike Probability].
-- Slicers: `DimDate[Date]`, `DimTicker[ticker]`, `volatility_forecasts[risk_tier]`.
-
-PAGE 2: Ticker & Price Microstructure Drilldown
-- Main Visuals:
-  - Multi-Ticker Matrix Table: `ticker`, [Avg Intraday Spread %],
-    [Avg Volatility Spike Probability], [Avg LSTM Sequence Signal],
+  - Multi-Ticker Risk Matrix Table: `ticker`, [Avg Volatility Spike Probability],
+    [Avg Intraday Spread %], [Avg LSTM Sequence Signal], [Net Market Sentiment Index],
     [Extreme Risk Ticker Count], [Model Spike Hit Rate].
-  - Dual-Axis Line Chart: `stock_prices[close_price]` vs
-    `volatility_forecasts[rolling_vol_7d]` filtered by single ticker.
-  - Scatter Plot: `volatility_forecasts[net_sentiment]` (X-axis) vs
+
+PAGE 2: FinBERT Sentiment, Microstructure & GenAI Risk Log
+- Slicers (Synced with Page 1):
+  - `DimTicker[ticker]`, `news_headlines[lda_topic_label]`,
+    `volatility_forecasts[risk_tier]`
+- Main Visuals:
+  - Dual-Axis Line Chart: `stock_prices[close_price]` vs.
+    `volatility_forecasts[rolling_vol_7d]` over `DimDate[Date]`.
+  - Scatter Plot: `volatility_forecasts[net_sentiment]` (X-axis) vs.
     `volatility_forecasts[spike_probability]` (Y-axis), sized by
     `stock_prices[volume]`, colored by `risk_tier`.
-
-PAGE 3: FinBERT NLP & GenAI Alert Command Log
-- Main Visuals:
-  - Clustered Bar Chart: News Count & [Avg Volatility Spike Probability] by
-    `news_headlines[lda_topic_label]`.
-  - Stacked Area Chart: Daily `finbert_pos_prob` vs `finbert_neg_prob` trend.
-  - Interactive Alert Table: `trade_date`, `ticker`, `risk_tier`,
+  - Clustered Bar Chart: Headline Count & [Avg Volatility Spike Probability]
+    by `news_headlines[lda_topic_label]`.
+  - Interactive High/Extreme Alert Table: `trade_date`, `ticker`, `risk_tier`,
     `spike_probability`, `headline`, `top_shap_drivers`, `genai_risk_briefing`
-    (filtered to `risk_tier IN {"HIGH", "EXTREME"}`).
+    (visual-level filter: `risk_tier IN {"HIGH", "EXTREME"}`).

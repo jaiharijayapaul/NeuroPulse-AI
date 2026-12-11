@@ -9,7 +9,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import shap
-from imblearn.over_sampling import SMOTE
+from imblearn.over_sampling import SMOTENC
 from lightgbm import LGBMClassifier
 from sklearn.metrics import (
     accuracy_score,
@@ -149,13 +149,15 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
     X_train, y_train = X_all.loc[train_mask], y_all[train_mask]
     X_test, y_test = X_all.loc[test_mask], y_all[test_mask]
 
-    # Balance ONLY training set using SMOTE
+    # Balance ONLY training set using SMOTENC so categorical lda_topic stays discrete
     pre_pos = int((y_train == 1).sum())
     pre_neg = int((y_train == 0).sum())
     if pre_pos >= 6 and pre_neg >= 6:
-        smote = SMOTE(random_state=RANDOM_STATE)
+        lda_col_idx = [FEATURE_COLUMNS.index("lda_topic")]
+        smote = SMOTENC(categorical_features=lda_col_idx, random_state=RANDOM_STATE)
         X_train_bal, y_train_bal = smote.fit_resample(X_train, y_train)
         X_train_bal = pd.DataFrame(X_train_bal, columns=FEATURE_COLUMNS)
+        X_train_bal["lda_topic"] = X_train_bal["lda_topic"].round().astype(int)
     else:
         X_train_bal, y_train_bal = X_train, y_train
 

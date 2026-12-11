@@ -69,7 +69,7 @@ NewsPulse AI/
 ├── frontend/
 │   └── app.py                  # 4-Tab Streamlit UI
 ├── powerbi/
-│   └── dax_measures.txt        # DAX formulas & 3-page dashboard blueprint
+│   └── dax_measures.txt        # DAX formulas & 2-page dashboard blueprint
 ├── .env.example
 ├── requirements.txt
 └── README.md
@@ -165,5 +165,5 @@ Open `http://localhost:8501` to access all 4 tabs:
 1. Open Power BI Desktop -> **Get Data -> MySQL database**.
 2. Server: `localhost:3306`, Database: `newspulse_db`.
 3. Import `stock_prices`, `news_headlines`, `volatility_forecasts`, and `vw_market_feature_mart`.
-4. Copy the DAX measures and configure the 3-page layout detailed in `powerbi/dax_measures.txt`.
+4. Copy the DAX measures and configure the 2-page layout detailed in `powerbi/dax_measures.txt`.
 5. *(Optional)* Publish to Power BI Service and paste the embed URL into `POWERBI_EMBED_URL` inside `.env`.

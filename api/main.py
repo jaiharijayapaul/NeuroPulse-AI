@@ -103,26 +103,63 @@ def _require_ready() -> None:
 def _fetch_prior_ticker_history(
     engine: Engine, ticker: str, ref_date: str, limit: int = LSTM_SEQ_LEN - 1
 ) -> pd.DataFrame:
-    """Retrieve up to 9 preceding trading days for a ticker from vw_market_feature_mart."""
+    """Retrieve up to 16 preceding trading days for a ticker using indexed table lookups."""
+    fetch_limit = max(limit + 8, 17)
     query = text(
         """
         SELECT
-            ticker, trade_date, open_price, high_price, low_price, close_price, volume,
-            daily_return_pct, intraday_spread_pct, rolling_vol_7d, volume_ratio,
-            finbert_neg_prob, finbert_pos_prob, net_sentiment
-        FROM vw_market_feature_mart
-        WHERE ticker = :ticker
-          AND trade_date < :ref_date
-        ORDER BY trade_date DESC
+            sp.ticker,
+            sp.trade_date,
+            CAST(sp.open_price AS DOUBLE) AS open_price,
+            CAST(sp.high_price AS DOUBLE) AS high_price,
+            CAST(sp.low_price AS DOUBLE) AS low_price,
+            CAST(sp.close_price AS DOUBLE) AS close_price,
+            CAST(sp.volume AS DOUBLE) AS volume,
+            COALESCE(nh.finbert_neg_prob, 0.0) AS finbert_neg_prob,
+            COALESCE(nh.finbert_pos_prob, 0.0) AS finbert_pos_prob,
+            COALESCE(nh.net_sentiment, 0.0) AS net_sentiment
+        FROM stock_prices sp
+        LEFT JOIN (
+            SELECT
+                ticker,
+                trade_date,
+                AVG(finbert_neg_prob) AS finbert_neg_prob,
+                AVG(finbert_pos_prob) AS finbert_pos_prob,
+                AVG(net_sentiment) AS net_sentiment
+            FROM news_headlines
+            WHERE ticker = :ticker
+              AND trade_date < :ref_date
+            GROUP BY ticker, trade_date
+        ) nh
+            ON sp.ticker = nh.ticker
+           AND sp.trade_date = nh.trade_date
+        WHERE sp.ticker = :ticker
+          AND sp.trade_date < :ref_date
+        ORDER BY sp.trade_date DESC
         LIMIT :limit_n
         """
     )
     try:
         with engine.connect() as conn:
-            df = pd.read_sql(query, conn, params={"ticker": ticker, "ref_date": ref_date, "limit_n": limit})
+            df = pd.read_sql(
+                query, conn, params={"ticker": ticker, "ref_date": ref_date, "limit_n": fetch_limit}
+            )
         if df.empty:
             return df
-        return df.sort_values("trade_date").reset_index(drop=True)
+        df = df.sort_values("trade_date").reset_index(drop=True)
+        prev_close = df["close_price"].shift(1)
+        df["daily_return_pct"] = np.where(
+            prev_close.notna() & (prev_close > 0),
+            ((df["close_price"] - prev_close) / prev_close) * 100.0,
+            ((df["close_price"] - df["open_price"]) / np.maximum(df["open_price"], 1e-6)) * 100.0,
+        )
+        df["intraday_spread_pct"] = (
+            (df["high_price"] - df["low_price"]) / np.maximum(df["open_price"], 1e-6)
+        ) * 100.0
+        df["rolling_vol_7d"] = df["daily_return_pct"].rolling(7, min_periods=2).std().fillna(0.0)
+        avg_vol_7d = df["volume"].rolling(7, min_periods=1).mean()
+        df["volume_ratio"] = df["volume"] / np.maximum(avg_vol_7d, 1.0)
+        return df.tail(limit).reset_index(drop=True)
     except Exception as exc:
         logger.warning("Could not query prior history for %s: %s", ticker, exc)
         return pd.DataFrame()
@@ -191,14 +228,21 @@ def _compute_technical_features_and_lstm(
     )
 
     intraday_spread_pct = ((high_price - low_price) / max(open_price, 1e-6)) * 100.0
+    intraday_return_pct = ((close_price - open_price) / max(open_price, 1e-6)) * 100.0
+    use_prior_context = False
     if not hist_df.empty:
+        last_hist_dt = pd.to_datetime(hist_df["trade_date"].iloc[-1]).date()
+        cur_dt = pd.to_datetime(trade_date_str).date()
+        use_prior_context = abs((cur_dt - last_hist_dt).days) <= 14
+
+    if use_prior_context:
         prev_close = float(hist_df["close_price"].iloc[-1])
         daily_return_pct = ((close_price - prev_close) / max(prev_close, 1e-6)) * 100.0
         recent_returns = pd.concat(
             [hist_df["daily_return_pct"].tail(6).astype(float), pd.Series([daily_return_pct])],
             ignore_index=True,
         )
-        rolling_vol_7d = float(recent_returns.std(ddof=1)) if len(recent_returns) > 1 else 0.0
+        rolling_vol_7d = float(recent_returns.std(ddof=1)) if len(recent_returns) > 1 else abs(daily_return_pct)
         rolling_return_7d = float(recent_returns.mean())
         recent_vols = pd.concat(
             [hist_df["volume"].tail(6).astype(float), pd.Series([float(volume)])],
@@ -207,10 +251,14 @@ def _compute_technical_features_and_lstm(
         avg_vol = float(recent_vols.mean())
         volume_ratio = float(volume) / max(avg_vol, 1.0)
     else:
-        daily_return_pct = ((close_price - open_price) / max(open_price, 1e-6)) * 100.0
-        rolling_vol_7d = abs(daily_return_pct)
-        rolling_return_7d = daily_return_pct
-        volume_ratio = 1.0
+        daily_return_pct = intraday_return_pct
+        rolling_vol_7d = max(abs(intraday_return_pct), intraday_spread_pct * 0.65)
+        rolling_return_7d = intraday_return_pct
+        if not hist_df.empty:
+            avg_vol = float(hist_df["volume"].tail(7).astype(float).mean())
+            volume_ratio = float(volume) / max(avg_vol, 1.0)
+        else:
+            volume_ratio = 1.0
 
     current_seq_row = pd.DataFrame(
         [
@@ -231,7 +279,7 @@ def _compute_technical_features_and_lstm(
         ]
     )
 
-    if not hist_df.empty:
+    if use_prior_context and not hist_df.empty:
         seq_df = pd.concat(
             [hist_df[LSTM_FEATURE_COLUMNS], current_seq_row[LSTM_FEATURE_COLUMNS]],
             ignore_index=True,
