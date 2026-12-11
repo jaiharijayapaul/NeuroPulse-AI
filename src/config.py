@@ -53,33 +53,33 @@ RISK_TIER_THRESHOLDS = {
     "HIGH_MAX": 0.80,
 }
 
-# Canonical feature vectors shared across training, batch, and live API inference
+# Canonical scale-invariant feature vectors shared across training, batch, and live API inference
 LSTM_FEATURE_COLUMNS = [
-    "open_price",
-    "high_price",
-    "low_price",
-    "close_price",
-    "volume",
     "daily_return_pct",
     "intraday_spread_pct",
+    "body_return_pct",
+    "close_position_in_range",
     "rolling_vol_7d",
+    "rolling_vol_21d",
+    "vol_regime_ratio",
     "volume_ratio",
+    "volume_ratio_21d",
     "finbert_neg_prob",
     "finbert_pos_prob",
     "net_sentiment",
 ]
 
 FEATURE_COLUMNS = [
-    "open_price",
-    "high_price",
-    "low_price",
-    "close_price",
-    "volume",
     "daily_return_pct",
     "intraday_spread_pct",
+    "body_return_pct",
+    "close_position_in_range",
     "rolling_vol_7d",
+    "rolling_vol_21d",
     "rolling_return_7d",
+    "vol_regime_ratio",
     "volume_ratio",
+    "volume_ratio_21d",
     "lda_topic",
     "finbert_neg_prob",
     "finbert_pos_prob",

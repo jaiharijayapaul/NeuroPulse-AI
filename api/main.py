@@ -41,7 +41,11 @@ from src.config import (
 from src.genai_analyst import _deterministic_fallback_briefing, generate_risk_briefing
 from src.ingest_data import compute_headline_hash
 from src.lstm_volatility import LSTMVolatilityScorer
-from src.ml_volatility_model import _normalize_shap_array, extract_top_shap_drivers
+from src.ml_volatility_model import (
+    XGB_BASE_MODEL_PATH,
+    _normalize_shap_array,
+    extract_top_shap_drivers,
+)
 from src.nlp_finbert import FinBERTNLPPipeline
 
 logger = get_logger(__name__)
@@ -53,8 +57,10 @@ class AppState:
     nlp: Optional[FinBERTNLPPipeline] = None
     lstm: Optional[LSTMVolatilityScorer] = None
     xgb_model: Any = None
+    xgb_base_model: Any = None
     shap_explainer: Any = None
     feature_columns: List[str] = FEATURE_COLUMNS
+    decision_threshold: float = 0.50
     metrics_payload: Dict[str, Any] = {}
     engine: Optional[Engine] = None
 
@@ -69,11 +75,18 @@ async def lifespan(_app: FastAPI):
     state.nlp = FinBERTNLPPipeline.load_from_artifacts()
     state.lstm = LSTMVolatilityScorer.load_from_artifacts()
     state.xgb_model = joblib.load(XGB_MODEL_PATH)
-    state.shap_explainer = shap.TreeExplainer(state.xgb_model)
+    if XGB_BASE_MODEL_PATH.exists():
+        state.xgb_base_model = joblib.load(XGB_BASE_MODEL_PATH)
+    elif hasattr(state.xgb_model, "calibrated_classifiers_"):
+        state.xgb_base_model = state.xgb_model.calibrated_classifiers_[0].estimator.estimator
+    else:
+        state.xgb_base_model = state.xgb_model
+    state.shap_explainer = shap.TreeExplainer(state.xgb_base_model)
     if FEATURE_COLUMNS_PATH.exists():
         state.feature_columns = json.loads(FEATURE_COLUMNS_PATH.read_text(encoding="utf-8"))
     if METRICS_PATH.exists():
         state.metrics_payload = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
+        state.decision_threshold = float(state.metrics_payload.get("decision_threshold", 0.50))
     state.engine = get_engine(include_db=True)
     logger.info("NewsPulse AI FastAPI artifacts loaded and ready.")
     try:
@@ -103,8 +116,8 @@ def _require_ready() -> None:
 def _fetch_prior_ticker_history(
     engine: Engine, ticker: str, ref_date: str, limit: int = LSTM_SEQ_LEN - 1
 ) -> pd.DataFrame:
-    """Retrieve up to 16 preceding trading days for a ticker using indexed table lookups."""
-    fetch_limit = max(limit + 8, 17)
+    """Retrieve preceding trading days for a ticker using indexed table lookups."""
+    fetch_limit = max(limit + 22, 32)
     query = text(
         """
         SELECT
@@ -156,10 +169,27 @@ def _fetch_prior_ticker_history(
         df["intraday_spread_pct"] = (
             (df["high_price"] - df["low_price"]) / np.maximum(df["open_price"], 1e-6)
         ) * 100.0
+        df["body_return_pct"] = (
+            (df["close_price"] - df["open_price"]) / np.maximum(df["open_price"], 1e-6)
+        ) * 100.0
+        hl_span = df["high_price"] - df["low_price"]
+        df["close_position_in_range"] = np.where(
+            hl_span > 0,
+            (df["close_price"] - df["low_price"]) / hl_span,
+            0.5,
+        )
         df["rolling_vol_7d"] = df["daily_return_pct"].rolling(7, min_periods=2).std().fillna(0.0)
+        df["rolling_vol_21d"] = df["daily_return_pct"].rolling(21, min_periods=2).std().fillna(0.0)
+        df["vol_regime_ratio"] = np.where(
+            df["rolling_vol_21d"] > 0,
+            df["rolling_vol_7d"] / df["rolling_vol_21d"],
+            1.0,
+        )
         avg_vol_7d = df["volume"].rolling(7, min_periods=1).mean()
+        avg_vol_21d = df["volume"].rolling(21, min_periods=1).mean()
         df["volume_ratio"] = df["volume"] / np.maximum(avg_vol_7d, 1.0)
-        return df.tail(limit).reset_index(drop=True)
+        df["volume_ratio_21d"] = df["volume"] / np.maximum(avg_vol_21d, 1.0)
+        return df.tail(max(limit, 20)).reset_index(drop=True)
     except Exception as exc:
         logger.warning("Could not query prior history for %s: %s", ticker, exc)
         return pd.DataFrame()
@@ -220,7 +250,7 @@ def _compute_technical_features_and_lstm(
     finbert_pos_prob: float,
     net_sentiment: float,
 ) -> Tuple[Dict[str, float], float]:
-    """Compute SQL-equivalent technical features + 10-day PyTorch LSTM signal."""
+    """Compute scale-invariant microstructure features + 10-day PyTorch LSTM signal."""
     hist_df = (
         _fetch_prior_ticker_history(state.engine, ticker, trade_date_str)
         if state.engine is not None
@@ -228,7 +258,10 @@ def _compute_technical_features_and_lstm(
     )
 
     intraday_spread_pct = ((high_price - low_price) / max(open_price, 1e-6)) * 100.0
-    intraday_return_pct = ((close_price - open_price) / max(open_price, 1e-6)) * 100.0
+    body_return_pct = ((close_price - open_price) / max(open_price, 1e-6)) * 100.0
+    hl_span = high_price - low_price
+    close_position_in_range = (close_price - low_price) / hl_span if hl_span > 0 else 0.5
+
     use_prior_context = False
     if not hist_df.empty:
         last_hist_dt = pd.to_datetime(hist_df["trade_date"].iloc[-1]).date()
@@ -238,40 +271,58 @@ def _compute_technical_features_and_lstm(
     if use_prior_context:
         prev_close = float(hist_df["close_price"].iloc[-1])
         daily_return_pct = ((close_price - prev_close) / max(prev_close, 1e-6)) * 100.0
-        recent_returns = pd.concat(
+        ret_7d = pd.concat(
             [hist_df["daily_return_pct"].tail(6).astype(float), pd.Series([daily_return_pct])],
             ignore_index=True,
         )
-        rolling_vol_7d = float(recent_returns.std(ddof=1)) if len(recent_returns) > 1 else abs(daily_return_pct)
-        rolling_return_7d = float(recent_returns.mean())
-        recent_vols = pd.concat(
+        ret_21d = pd.concat(
+            [hist_df["daily_return_pct"].tail(20).astype(float), pd.Series([daily_return_pct])],
+            ignore_index=True,
+        )
+        rolling_vol_7d = float(ret_7d.std(ddof=1)) if len(ret_7d) > 1 else abs(daily_return_pct)
+        rolling_vol_21d = float(ret_21d.std(ddof=1)) if len(ret_21d) > 1 else rolling_vol_7d
+        rolling_return_7d = float(ret_7d.mean())
+        vol_regime_ratio = rolling_vol_7d / rolling_vol_21d if rolling_vol_21d > 0 else 1.0
+
+        vol_7d = pd.concat(
             [hist_df["volume"].tail(6).astype(float), pd.Series([float(volume)])],
             ignore_index=True,
         )
-        avg_vol = float(recent_vols.mean())
-        volume_ratio = float(volume) / max(avg_vol, 1.0)
+        vol_21d = pd.concat(
+            [hist_df["volume"].tail(20).astype(float), pd.Series([float(volume)])],
+            ignore_index=True,
+        )
+        volume_ratio = float(volume) / max(float(vol_7d.mean()), 1.0)
+        volume_ratio_21d = float(volume) / max(float(vol_21d.mean()), 1.0)
     else:
-        daily_return_pct = intraday_return_pct
-        rolling_vol_7d = max(abs(intraday_return_pct), intraday_spread_pct * 0.65)
-        rolling_return_7d = intraday_return_pct
+        daily_return_pct = body_return_pct
+        rolling_vol_7d = max(abs(body_return_pct), intraday_spread_pct * 0.65)
         if not hist_df.empty:
-            avg_vol = float(hist_df["volume"].tail(7).astype(float).mean())
-            volume_ratio = float(volume) / max(avg_vol, 1.0)
+            hist_vol_21 = float(hist_df["rolling_vol_21d"].iloc[-1])
+            rolling_vol_21d = max(hist_vol_21, rolling_vol_7d * 0.5, 0.5)
+            avg_vol_7 = float(hist_df["volume"].tail(7).astype(float).mean())
+            avg_vol_21 = float(hist_df["volume"].tail(21).astype(float).mean())
+            volume_ratio = float(volume) / max(avg_vol_7, 1.0)
+            volume_ratio_21d = float(volume) / max(avg_vol_21, 1.0)
         else:
+            rolling_vol_21d = max(rolling_vol_7d * 0.75, 0.5)
             volume_ratio = 1.0
+            volume_ratio_21d = 1.0
+        rolling_return_7d = body_return_pct
+        vol_regime_ratio = rolling_vol_7d / rolling_vol_21d if rolling_vol_21d > 0 else 1.0
 
     current_seq_row = pd.DataFrame(
         [
             {
-                "open_price": open_price,
-                "high_price": high_price,
-                "low_price": low_price,
-                "close_price": close_price,
-                "volume": float(volume),
                 "daily_return_pct": daily_return_pct,
                 "intraday_spread_pct": intraday_spread_pct,
+                "body_return_pct": body_return_pct,
+                "close_position_in_range": close_position_in_range,
                 "rolling_vol_7d": rolling_vol_7d,
+                "rolling_vol_21d": rolling_vol_21d,
+                "vol_regime_ratio": vol_regime_ratio,
                 "volume_ratio": volume_ratio,
+                "volume_ratio_21d": volume_ratio_21d,
                 "finbert_neg_prob": finbert_neg_prob,
                 "finbert_pos_prob": finbert_pos_prob,
                 "net_sentiment": net_sentiment,
@@ -281,7 +332,7 @@ def _compute_technical_features_and_lstm(
 
     if use_prior_context and not hist_df.empty:
         seq_df = pd.concat(
-            [hist_df[LSTM_FEATURE_COLUMNS], current_seq_row[LSTM_FEATURE_COLUMNS]],
+            [hist_df.tail(LSTM_SEQ_LEN - 1)[LSTM_FEATURE_COLUMNS], current_seq_row[LSTM_FEATURE_COLUMNS]],
             ignore_index=True,
         )
     else:
@@ -291,9 +342,14 @@ def _compute_technical_features_and_lstm(
     tech = {
         "daily_return_pct": round(daily_return_pct, 4),
         "intraday_spread_pct": round(intraday_spread_pct, 4),
+        "body_return_pct": round(body_return_pct, 4),
+        "close_position_in_range": round(close_position_in_range, 4),
         "rolling_vol_7d": round(rolling_vol_7d, 4),
+        "rolling_vol_21d": round(rolling_vol_21d, 4),
         "rolling_return_7d": round(rolling_return_7d, 4),
+        "vol_regime_ratio": round(vol_regime_ratio, 4),
         "volume_ratio": round(volume_ratio, 4),
+        "volume_ratio_21d": round(volume_ratio_21d, 4),
     }
     return tech, lstm_signal
 
@@ -358,7 +414,7 @@ def _persist_predictions_to_mysql(records: List[Dict[str, Any]], source: str) ->
             :predicted_spike, NULL, :risk_tier, :finbert_neg_prob,
             :finbert_pos_prob, :net_sentiment, :lda_topic, :lstm_volatility_signal,
             :intraday_spread_pct, :rolling_vol_7d, :top_shap_drivers,
-            :genai_risk_briefing, 'XGBoost', :prediction_source
+            :genai_risk_briefing, 'XGBoost (Calibrated)', :prediction_source
         )
         ON DUPLICATE KEY UPDATE
             headline_id = VALUES(headline_id),
@@ -479,16 +535,7 @@ def predict_headline(payload: MarketHeadlineRequest) -> VolatilityPredictionResp
     )
 
     feature_dict = {
-        "open_price": payload.open_price,
-        "high_price": payload.high_price,
-        "low_price": payload.low_price,
-        "close_price": payload.close_price,
-        "volume": float(payload.volume),
-        "daily_return_pct": tech["daily_return_pct"],
-        "intraday_spread_pct": tech["intraday_spread_pct"],
-        "rolling_vol_7d": tech["rolling_vol_7d"],
-        "rolling_return_7d": tech["rolling_return_7d"],
-        "volume_ratio": tech["volume_ratio"],
+        **tech,
         "lda_topic": int(nlp_row["lda_topic"]),
         "finbert_neg_prob": float(nlp_row["finbert_neg_prob"]),
         "finbert_pos_prob": float(nlp_row["finbert_pos_prob"]),
@@ -497,7 +544,7 @@ def predict_headline(payload: MarketHeadlineRequest) -> VolatilityPredictionResp
     }
     X_row = pd.DataFrame([[feature_dict[c] for c in state.feature_columns]], columns=state.feature_columns)
     spike_prob = float(state.xgb_model.predict_proba(X_row)[0, 1])
-    predicted_spike = int(spike_prob >= 0.50)
+    predicted_spike = int(spike_prob >= state.decision_threshold)
     risk_tier = classify_risk_tier(spike_prob)
 
     raw_shap = state.shap_explainer.shap_values(X_row)
@@ -597,7 +644,6 @@ async def predict_batch(file: UploadFile = File(...)) -> BatchResponse:
     if df.empty:
         raise HTTPException(status_code=400, detail="Uploaded CSV contains zero rows.")
 
-    # Normalize flexible column aliases
     col_map = {c.lower().strip(): c for c in df.columns}
     ticker_col = col_map.get("ticker") or col_map.get("name") or col_map.get("symbol")
     headline_col = col_map.get("headline") or col_map.get("sentence") or col_map.get("text")
@@ -664,16 +710,7 @@ async def predict_batch(file: UploadFile = File(...)) -> BatchResponse:
         )
 
         f_map = {
-            "open_price": open_p,
-            "high_price": high_p,
-            "low_price": low_p,
-            "close_price": close_p,
-            "volume": float(vol),
-            "daily_return_pct": tech["daily_return_pct"],
-            "intraday_spread_pct": tech["intraday_spread_pct"],
-            "rolling_vol_7d": tech["rolling_vol_7d"],
-            "rolling_return_7d": tech["rolling_return_7d"],
-            "volume_ratio": tech["volume_ratio"],
+            **tech,
             "lda_topic": int(nlp_r["lda_topic"]),
             "finbert_neg_prob": float(nlp_r["finbert_neg_prob"]),
             "finbert_pos_prob": float(nlp_r["finbert_pos_prob"]),
@@ -754,7 +791,7 @@ async def predict_batch(file: UploadFile = File(...)) -> BatchResponse:
             briefing = None
 
         rec["spike_probability"] = round(prob, 6)
-        rec["predicted_spike"] = int(prob >= 0.50)
+        rec["predicted_spike"] = int(prob >= state.decision_threshold)
         rec["risk_tier"] = tier
         rec["top_shap_drivers"] = drivers_raw
         rec["genai_risk_briefing"] = briefing

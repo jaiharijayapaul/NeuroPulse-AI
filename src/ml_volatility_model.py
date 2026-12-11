@@ -1,4 +1,4 @@
-"""XGBoost & LightGBM Volatility Ensemble, SMOTE Balancing, and SHAP Attribution."""
+"""XGBoost & LightGBM Volatility Ensemble, SMOTENC Balancing, Calibration & SHAP Attribution."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ import pandas as pd
 import shap
 from imblearn.over_sampling import SMOTENC
 from lightgbm import LGBMClassifier
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.frozen import FrozenEstimator
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
+    brier_score_loss,
     confusion_matrix,
     f1_score,
     precision_score,
@@ -24,6 +27,7 @@ from sqlalchemy import text
 from xgboost import XGBClassifier
 
 from src.config import (
+    DATA_PROCESSED_DIR,
     FEATURE_COLUMNS,
     FEATURE_COLUMNS_PATH,
     LGB_MODEL_PATH,
@@ -37,6 +41,7 @@ from src.config import (
 )
 
 logger = get_logger(__name__)
+XGB_BASE_MODEL_PATH = DATA_PROCESSED_DIR / "xgb_base_model.pkl"
 
 
 def _normalize_shap_array(shap_values: Any) -> np.ndarray:
@@ -46,7 +51,6 @@ def _normalize_shap_array(shap_values: Any) -> np.ndarray:
     else:
         arr = np.asarray(shap_values, dtype=float)
     if arr.ndim == 3:
-        # Shape (N, F, 2) -> positive class index 1
         arr = arr[:, :, -1]
     return arr
 
@@ -75,11 +79,11 @@ def extract_top_shap_drivers(
 
 
 def _evaluate_classifier(
-    name: str, model: Any, X_test: pd.DataFrame, y_test: np.ndarray
+    name: str, model: Any, X_test: pd.DataFrame, y_test: np.ndarray, threshold: float = 0.50
 ) -> Dict[str, Any]:
-    """Compute ROC-AUC, PR-AUC, F1, Precision, Recall, Accuracy, and Confusion Matrix."""
+    """Compute ROC-AUC, PR-AUC, F1, Precision, Recall, Accuracy, Brier Score & Confusion Matrix."""
     probs = model.predict_proba(X_test)[:, 1]
-    preds = (probs >= 0.50).astype(int)
+    preds = (probs >= threshold).astype(int)
     cm = confusion_matrix(y_test, preds, labels=[0, 1])
     return {
         "model": name,
@@ -89,12 +93,26 @@ def _evaluate_classifier(
         "precision": round(float(precision_score(y_test, preds, zero_division=0)), 4),
         "recall": round(float(recall_score(y_test, preds, zero_division=0)), 4),
         "accuracy": round(float(accuracy_score(y_test, preds)), 4),
+        "brier_score": round(float(brier_score_loss(y_test, probs)), 4),
         "confusion_matrix": cm.tolist(),
     }
 
 
+def _find_optimal_f1_threshold(probs: np.ndarray, y_true: np.ndarray) -> float:
+    """Tune binary alert threshold on calibration split without touching held-out test set."""
+    best_thresh = 0.50
+    best_f1 = -1.0
+    for thresh in np.linspace(0.25, 0.65, 41):
+        preds = (probs >= thresh).astype(int)
+        score = float(f1_score(y_true, preds, zero_division=0))
+        if score > best_f1:
+            best_f1 = score
+            best_thresh = float(thresh)
+    return round(best_thresh, 3)
+
+
 def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Merge SQL features + NLP + LSTM, train/compare XGBoost & LightGBM, compute SHAP."""
+    """Merge SQL features + NLP + LSTM, run SMOTENC + calibration + SHAP attribution."""
     if not LSTM_SIGNALS_PATH.exists():
         raise FileNotFoundError(
             f"LSTM signals missing at {LSTM_SIGNALS_PATH}. Run lstm_volatility.py first."
@@ -106,9 +124,11 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
             text(
                 """
                 SELECT
-                    ticker, trade_date, open_price, high_price, low_price, close_price, volume,
-                    daily_return_pct, intraday_spread_pct, rolling_vol_7d, rolling_return_7d,
-                    volume_ratio, is_volatility_spike, headline_id, headline, lda_topic,
+                    ticker, trade_date,
+                    daily_return_pct, intraday_spread_pct, body_return_pct,
+                    close_position_in_range, rolling_vol_7d, rolling_vol_21d,
+                    rolling_return_7d, vol_regime_ratio, volume_ratio, volume_ratio_21d,
+                    is_volatility_spike, headline_id, headline, lda_topic,
                     lda_topic_label, finbert_neg_prob, finbert_pos_prob, net_sentiment
                 FROM vw_market_feature_mart
                 WHERE headline_id IS NOT NULL
@@ -133,20 +153,24 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
     for col in FEATURE_COLUMNS:
         merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(0.0)
     merged["is_volatility_spike"] = merged["is_volatility_spike"].astype(int)
-
     merged = merged.sort_values(["trade_date", "ticker"]).reset_index(drop=True)
 
-    # Chronological 80/20 split to mirror forward out-of-sample forecasting
+    # Chronological 65% train / 15% calibration / 20% out-of-sample test split
     unique_dates = sorted(merged["trade_date"].unique())
-    split_idx = max(1, int(len(unique_dates) * 0.80))
-    cutoff_date = unique_dates[split_idx - 1]
-    train_mask = merged["trade_date"] <= cutoff_date
-    test_mask = ~train_mask
+    train_end_idx = max(1, int(len(unique_dates) * 0.65))
+    cal_end_idx = max(train_end_idx + 1, int(len(unique_dates) * 0.80))
+    train_cutoff = unique_dates[train_end_idx - 1]
+    cal_cutoff = unique_dates[cal_end_idx - 1]
+
+    train_mask = merged["trade_date"] <= train_cutoff
+    cal_mask = (merged["trade_date"] > train_cutoff) & (merged["trade_date"] <= cal_cutoff)
+    test_mask = merged["trade_date"] > cal_cutoff
 
     X_all = merged[FEATURE_COLUMNS].astype(float)
     y_all = merged["is_volatility_spike"].to_numpy()
 
     X_train, y_train = X_all.loc[train_mask], y_all[train_mask]
+    X_cal, y_cal = X_all.loc[cal_mask], y_all[cal_mask]
     X_test, y_test = X_all.loc[test_mask], y_all[test_mask]
 
     # Balance ONLY training set using SMOTENC so categorical lda_topic stays discrete
@@ -162,7 +186,7 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
         X_train_bal, y_train_bal = X_train, y_train
 
     logger.info(
-        "Training set before SMOTE: %d rows (%d pos / %d neg); after SMOTE: %d rows (%d pos / %d neg).",
+        "Training set before SMOTENC: %d rows (%d pos / %d neg); after SMOTENC: %d rows (%d pos / %d neg).",
         len(y_train),
         pre_pos,
         pre_neg,
@@ -171,45 +195,82 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
         int((y_train_bal == 0).sum()),
     )
 
-    xgb_model = XGBClassifier(
+    xgb_base = XGBClassifier(
         n_estimators=260,
-        max_depth=5,
-        learning_rate=0.05,
+        max_depth=4,
+        learning_rate=0.04,
         subsample=0.85,
         colsample_bytree=0.85,
-        reg_lambda=1.5,
+        reg_lambda=2.0,
         eval_metric="logloss",
         random_state=RANDOM_STATE,
         n_jobs=-1,
     )
-    xgb_model.fit(X_train_bal, y_train_bal)
+    xgb_base.fit(X_train_bal, y_train_bal)
 
-    lgb_model = LGBMClassifier(
+    # Calibrate probabilities on unbalanced chronological validation slice (Platt scaling)
+    xgb_calibrated = CalibratedClassifierCV(FrozenEstimator(xgb_base), method="sigmoid")
+    xgb_calibrated.fit(X_cal, y_cal)
+
+    # Comparator 1: Native scale_pos_weight XGBoost (no oversampling)
+    spw = max(1.0, pre_neg / max(1, pre_pos))
+    xgb_spw = XGBClassifier(
         n_estimators=260,
-        max_depth=5,
-        learning_rate=0.05,
+        max_depth=4,
+        learning_rate=0.04,
         subsample=0.85,
         colsample_bytree=0.85,
-        reg_lambda=1.5,
+        reg_lambda=2.0,
+        scale_pos_weight=spw,
+        eval_metric="logloss",
+        random_state=RANDOM_STATE,
+        n_jobs=-1,
+    )
+    xgb_spw.fit(X_train, y_train)
+
+    # Comparator 2: LightGBM + SMOTENC + Calibration
+    lgb_base = LGBMClassifier(
+        n_estimators=260,
+        max_depth=4,
+        learning_rate=0.04,
+        subsample=0.85,
+        colsample_bytree=0.85,
+        reg_lambda=2.0,
         random_state=RANDOM_STATE,
         n_jobs=-1,
         verbose=-1,
     )
-    lgb_model.fit(X_train_bal, y_train_bal)
+    lgb_base.fit(X_train_bal, y_train_bal)
+    lgb_calibrated = CalibratedClassifierCV(FrozenEstimator(lgb_base), method="sigmoid")
+    lgb_calibrated.fit(X_cal, y_cal)
 
-    xgb_metrics = _evaluate_classifier("XGBoost", xgb_model, X_test, y_test)
-    lgb_metrics = _evaluate_classifier("LightGBM", lgb_model, X_test, y_test)
-    logger.info("XGBoost Test Metrics: %s", xgb_metrics)
-    logger.info("LightGBM Test Metrics: %s", lgb_metrics)
+    cal_probs = xgb_calibrated.predict_proba(X_cal)[:, 1]
+    optimal_thresh = _find_optimal_f1_threshold(cal_probs, y_cal)
 
-    # Persist primary XGBoost model, LightGBM comparator, and feature schema
-    joblib.dump(xgb_model, XGB_MODEL_PATH)
-    joblib.dump(lgb_model, LGB_MODEL_PATH)
+    xgb_metrics = _evaluate_classifier(
+        "XGBoost (SMOTENC + Calibrated)", xgb_calibrated, X_test, y_test, threshold=optimal_thresh
+    )
+    xgb_spw_metrics = _evaluate_classifier(
+        "XGBoost (scale_pos_weight)", xgb_spw, X_test, y_test, threshold=0.50
+    )
+    lgb_metrics = _evaluate_classifier(
+        "LightGBM (SMOTENC + Calibrated)", lgb_calibrated, X_test, y_test, threshold=optimal_thresh
+    )
+
+    logger.info("Optimal validation F1 threshold: %.3f", optimal_thresh)
+    logger.info("XGBoost (SMOTENC + Calibrated): %s", xgb_metrics)
+    logger.info("XGBoost (scale_pos_weight): %s", xgb_spw_metrics)
+    logger.info("LightGBM (SMOTENC + Calibrated): %s", lgb_metrics)
+
+    # Persist calibrated primary model, base TreeExplainer model, LightGBM comparator & schema
+    joblib.dump(xgb_calibrated, XGB_MODEL_PATH)
+    joblib.dump(xgb_base, XGB_BASE_MODEL_PATH)
+    joblib.dump(lgb_calibrated, LGB_MODEL_PATH)
     FEATURE_COLUMNS_PATH.write_text(json.dumps(FEATURE_COLUMNS, indent=2), encoding="utf-8")
 
-    # SHAP TreeExplainer attribution across all scored rows
+    # SHAP TreeExplainer runs on underlying tree ensemble for exact feature attribution
     logger.info("Computing SHAP TreeExplainer attributions for %d records...", len(X_all))
-    explainer = shap.TreeExplainer(xgb_model)
+    explainer = shap.TreeExplainer(xgb_base)
     raw_shap = explainer.shap_values(X_all)
     shap_matrix = _normalize_shap_array(raw_shap)
 
@@ -223,7 +284,7 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
         reverse=True,
     )
 
-    spike_probs = xgb_model.predict_proba(X_all)[:, 1]
+    spike_probs = xgb_calibrated.predict_proba(X_all)[:, 1]
     X_np = X_all.to_numpy(dtype=float)
 
     top_drivers_json: List[str] = []
@@ -238,16 +299,18 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
 
     scored_df = merged.copy()
     scored_df["spike_probability"] = np.round(spike_probs, 6)
-    scored_df["predicted_spike"] = (spike_probs >= 0.50).astype(int)
+    scored_df["predicted_spike"] = (spike_probs >= optimal_thresh).astype(int)
     scored_df["actual_spike"] = scored_df["is_volatility_spike"].astype(int)
     scored_df["risk_tier"] = [classify_risk_tier(p) for p in spike_probs]
     scored_df["top_shap_drivers"] = top_drivers_json
-    scored_df["model_name"] = "XGBoost"
+    scored_df["model_name"] = "XGBoost (Calibrated)"
 
     metrics_payload: Dict[str, Any] = {
         "primary_model": "XGBoost",
+        "decision_threshold": optimal_thresh,
         "models": {
             "XGBoost": xgb_metrics,
+            "XGBoost_SPW": xgb_spw_metrics,
             "LightGBM": lgb_metrics,
         },
         "global_shap_importance": global_importance,
@@ -255,9 +318,10 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
             "total_scored_rows": int(len(scored_df)),
             "train_rows_pre_smote": int(len(y_train)),
             "train_rows_post_smote": int(len(y_train_bal)),
+            "calibration_rows": int(len(y_cal)),
             "test_rows": int(len(y_test)),
             "test_positive_rate": round(float(y_test.mean()), 4),
-            "cutoff_date": cutoff_date,
+            "cutoff_date": cal_cutoff,
             "date_min": str(scored_df["trade_date"].min()),
             "date_max": str(scored_df["trade_date"].max()),
             "n_tickers": int(scored_df["ticker"].nunique()),

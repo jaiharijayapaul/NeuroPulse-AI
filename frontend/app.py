@@ -490,16 +490,17 @@ with tab3:
         for m_name, m_vals in models_dict.items():
             comp_rows.append(
                 {
-                    "Model": m_name,
+                    "Model": m_vals.get("model", m_name),
                     "ROC-AUC": m_vals.get("roc_auc"),
                     "PR-AUC": m_vals.get("pr_auc"),
                     "F1-Score": m_vals.get("f1_score"),
                     "Precision": m_vals.get("precision"),
                     "Recall": m_vals.get("recall"),
                     "Accuracy": m_vals.get("accuracy"),
+                    "Brier Score": m_vals.get("brier_score"),
                 }
             )
-        st.markdown("#### XGBoost vs LightGBM Chronological Test Comparison")
+        st.markdown("#### XGBoost (Calibrated vs scale_pos_weight) & LightGBM Test Comparison")
         st.dataframe(pd.DataFrame(comp_rows), width="stretch", hide_index=True)
 
         c_left, c_right = st.columns(2)

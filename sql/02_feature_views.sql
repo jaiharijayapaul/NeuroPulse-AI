@@ -20,11 +20,23 @@ WITH price_base AS (
         ) AS prev_close_price,
         ((CAST(sp.high_price AS DOUBLE) - CAST(sp.low_price AS DOUBLE))
             / NULLIF(CAST(sp.open_price AS DOUBLE), 0.0)) * 100.0 AS intraday_spread_pct,
+        ((CAST(sp.close_price AS DOUBLE) - CAST(sp.open_price AS DOUBLE))
+            / NULLIF(CAST(sp.open_price AS DOUBLE), 0.0)) * 100.0 AS body_return_pct,
+        CASE
+            WHEN (CAST(sp.high_price AS DOUBLE) - CAST(sp.low_price AS DOUBLE)) <= 0.0 THEN 0.5
+            ELSE (CAST(sp.close_price AS DOUBLE) - CAST(sp.low_price AS DOUBLE))
+                / (CAST(sp.high_price AS DOUBLE) - CAST(sp.low_price AS DOUBLE))
+        END AS close_position_in_range,
         AVG(CAST(sp.volume AS DOUBLE)) OVER (
             PARTITION BY sp.ticker
             ORDER BY sp.trade_date
             ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
-        ) AS avg_volume_7d
+        ) AS avg_volume_7d,
+        AVG(CAST(sp.volume AS DOUBLE)) OVER (
+            PARTITION BY sp.ticker
+            ORDER BY sp.trade_date
+            ROWS BETWEEN 20 PRECEDING AND CURRENT ROW
+        ) AS avg_volume_21d
     FROM stock_prices sp
 ),
 price_returns AS (
@@ -34,7 +46,8 @@ price_returns AS (
             WHEN pb.prev_close_price IS NULL OR pb.prev_close_price = 0.0 THEN 0.0
             ELSE ((pb.close_price - pb.prev_close_price) / pb.prev_close_price) * 100.0
         END AS daily_return_pct,
-        pb.volume / NULLIF(pb.avg_volume_7d, 0.0) AS volume_ratio
+        pb.volume / NULLIF(pb.avg_volume_7d, 0.0) AS volume_ratio,
+        pb.volume / NULLIF(pb.avg_volume_21d, 0.0) AS volume_ratio_21d
     FROM price_base pb
 ),
 rolling_stats AS (
@@ -48,6 +61,14 @@ rolling_stats AS (
             ),
             0.0
         ) AS rolling_vol_7d,
+        COALESCE(
+            STDDEV_SAMP(pr.daily_return_pct) OVER (
+                PARTITION BY pr.ticker
+                ORDER BY pr.trade_date
+                ROWS BETWEEN 20 PRECEDING AND CURRENT ROW
+            ),
+            0.0
+        ) AS rolling_vol_21d,
         COALESCE(
             AVG(pr.daily_return_pct) OVER (
                 PARTITION BY pr.ticker
@@ -119,10 +140,18 @@ SELECT
     rs.volume,
     rs.daily_return_pct,
     rs.intraday_spread_pct,
+    rs.body_return_pct,
+    rs.close_position_in_range,
     rs.rolling_vol_7d,
+    rs.rolling_vol_21d,
     rs.rolling_return_7d,
+    CASE
+        WHEN rs.rolling_vol_21d > 0.0 THEN rs.rolling_vol_7d / rs.rolling_vol_21d
+        ELSE 1.0
+    END AS vol_regime_ratio,
     rs.avg_volume_7d,
     COALESCE(rs.volume_ratio, 1.0) AS volume_ratio,
+    COALESCE(rs.volume_ratio_21d, 1.0) AS volume_ratio_21d,
     rs.next_day_spread_pct,
     rs.next_day_return_pct,
     CASE
