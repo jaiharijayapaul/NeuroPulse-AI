@@ -41,11 +41,7 @@ from src.config import (
 from src.genai_analyst import _deterministic_fallback_briefing, generate_risk_briefing
 from src.ingest_data import compute_headline_hash
 from src.lstm_volatility import LSTMVolatilityScorer
-from src.ml_volatility_model import (
-    XGB_BASE_MODEL_PATH,
-    _normalize_shap_array,
-    extract_top_shap_drivers,
-)
+from src.ml_volatility_model import _normalize_shap_array, extract_top_shap_drivers
 from src.nlp_finbert import FinBERTNLPPipeline
 
 logger = get_logger(__name__)
@@ -75,13 +71,8 @@ async def lifespan(_app: FastAPI):
     state.nlp = FinBERTNLPPipeline.load_from_artifacts()
     state.lstm = LSTMVolatilityScorer.load_from_artifacts()
     state.xgb_model = joblib.load(XGB_MODEL_PATH)
-    if XGB_BASE_MODEL_PATH.exists():
-        state.xgb_base_model = joblib.load(XGB_BASE_MODEL_PATH)
-    elif hasattr(state.xgb_model, "calibrated_classifiers_"):
-        state.xgb_base_model = state.xgb_model.calibrated_classifiers_[0].estimator.estimator
-    else:
-        state.xgb_base_model = state.xgb_model
-    state.shap_explainer = shap.TreeExplainer(state.xgb_base_model)
+    state.xgb_base_model = state.xgb_model
+    state.shap_explainer = shap.TreeExplainer(state.xgb_model)
     if FEATURE_COLUMNS_PATH.exists():
         state.feature_columns = json.loads(FEATURE_COLUMNS_PATH.read_text(encoding="utf-8"))
     if METRICS_PATH.exists():
@@ -98,9 +89,9 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="NewsPulse AI: Market Sentiment & Volatility Forecaster API",
+    title="NewsPulse AI: Stock News Sentiment & Price Risk API",
     version="1.0.0",
-    description="Real-time & batch financial sentiment + volatility forecasting with FinBERT, PyTorch LSTM, XGBoost, SHAP, and Gemini 2.5 Flash.",
+    description="Checks stock news mood and price moves to predict next-day price swing risk using FinBERT, PyTorch LSTM, XGBoost, SHAP, and Gemini AI.",
     lifespan=lifespan,
 )
 
@@ -109,7 +100,7 @@ def _require_ready() -> None:
     if state.nlp is None or state.lstm is None or state.xgb_model is None or state.shap_explainer is None:
         raise HTTPException(
             status_code=503,
-            detail="Model artifacts are not loaded. Run `python -m src.run_pipeline` first.",
+            detail="AI models are not ready yet. Run `python -m src.run_pipeline` first.",
         )
 
 
@@ -414,7 +405,7 @@ def _persist_predictions_to_mysql(records: List[Dict[str, Any]], source: str) ->
             :predicted_spike, NULL, :risk_tier, :finbert_neg_prob,
             :finbert_pos_prob, :net_sentiment, :lda_topic, :lstm_volatility_signal,
             :intraday_spread_pct, :rolling_vol_7d, :top_shap_drivers,
-            :genai_risk_briefing, 'XGBoost (Calibrated)', :prediction_source
+            :genai_risk_briefing, 'XGBoost (scale_pos_weight)', :prediction_source
         )
         ON DUPLICATE KEY UPDATE
             headline_id = VALUES(headline_id),
@@ -785,7 +776,7 @@ async def predict_batch(file: UploadFile = File(...)) -> BatchResponse:
                     net_sentiment=rec["net_sentiment"],
                     lstm_volatility_signal=rec["lstm_volatility_signal"],
                     top_shap_drivers=drivers_raw,
-                    reason="Batch alert synthesis",
+                    reason="Batch alert summary",
                 )
         else:
             briefing = None

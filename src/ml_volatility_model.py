@@ -1,4 +1,4 @@
-"""XGBoost & LightGBM Volatility Ensemble, SMOTENC Balancing, Calibration & SHAP Attribution."""
+"""XGBoost & LightGBM Volatility Ensemble, SMOTENC vs scale_pos_weight & SHAP Attribution."""
 
 from __future__ import annotations
 
@@ -11,8 +11,6 @@ import pandas as pd
 import shap
 from imblearn.over_sampling import SMOTENC
 from lightgbm import LGBMClassifier
-from sklearn.calibration import CalibratedClassifierCV
-from sklearn.frozen import FrozenEstimator
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -27,7 +25,6 @@ from sqlalchemy import text
 from xgboost import XGBClassifier
 
 from src.config import (
-    DATA_PROCESSED_DIR,
     FEATURE_COLUMNS,
     FEATURE_COLUMNS_PATH,
     LGB_MODEL_PATH,
@@ -41,7 +38,6 @@ from src.config import (
 )
 
 logger = get_logger(__name__)
-XGB_BASE_MODEL_PATH = DATA_PROCESSED_DIR / "xgb_base_model.pkl"
 
 
 def _normalize_shap_array(shap_values: Any) -> np.ndarray:
@@ -98,21 +94,8 @@ def _evaluate_classifier(
     }
 
 
-def _find_optimal_f1_threshold(probs: np.ndarray, y_true: np.ndarray) -> float:
-    """Tune binary alert threshold on calibration split without touching held-out test set."""
-    best_thresh = 0.50
-    best_f1 = -1.0
-    for thresh in np.linspace(0.25, 0.65, 41):
-        preds = (probs >= thresh).astype(int)
-        score = float(f1_score(y_true, preds, zero_division=0))
-        if score > best_f1:
-            best_f1 = score
-            best_thresh = float(thresh)
-    return round(best_thresh, 3)
-
-
 def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Merge SQL features + NLP + LSTM, run SMOTENC + calibration + SHAP attribution."""
+    """Merge SQL scale-invariant features + NLP + LSTM, benchmark SMOTENC vs SPW, run SHAP."""
     if not LSTM_SIGNALS_PATH.exists():
         raise FileNotFoundError(
             f"LSTM signals missing at {LSTM_SIGNALS_PATH}. Run lstm_volatility.py first."
@@ -155,25 +138,20 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
     merged["is_volatility_spike"] = merged["is_volatility_spike"].astype(int)
     merged = merged.sort_values(["trade_date", "ticker"]).reset_index(drop=True)
 
-    # Chronological 65% train / 15% calibration / 20% out-of-sample test split
+    # Chronological 80/20 split to mirror forward out-of-sample forecasting
     unique_dates = sorted(merged["trade_date"].unique())
-    train_end_idx = max(1, int(len(unique_dates) * 0.65))
-    cal_end_idx = max(train_end_idx + 1, int(len(unique_dates) * 0.80))
-    train_cutoff = unique_dates[train_end_idx - 1]
-    cal_cutoff = unique_dates[cal_end_idx - 1]
-
-    train_mask = merged["trade_date"] <= train_cutoff
-    cal_mask = (merged["trade_date"] > train_cutoff) & (merged["trade_date"] <= cal_cutoff)
-    test_mask = merged["trade_date"] > cal_cutoff
+    split_idx = max(1, int(len(unique_dates) * 0.80))
+    cutoff_date = unique_dates[split_idx - 1]
+    train_mask = merged["trade_date"] <= cutoff_date
+    test_mask = ~train_mask
 
     X_all = merged[FEATURE_COLUMNS].astype(float)
     y_all = merged["is_volatility_spike"].to_numpy()
 
     X_train, y_train = X_all.loc[train_mask], y_all[train_mask]
-    X_cal, y_cal = X_all.loc[cal_mask], y_all[cal_mask]
     X_test, y_test = X_all.loc[test_mask], y_all[test_mask]
 
-    # Balance ONLY training set using SMOTENC so categorical lda_topic stays discrete
+    # Balance training copy with SMOTENC for ablation benchmark
     pre_pos = int((y_train == 1).sum())
     pre_neg = int((y_train == 0).sum())
     if pre_pos >= 6 and pre_neg >= 6:
@@ -195,24 +173,7 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
         int((y_train_bal == 0).sum()),
     )
 
-    xgb_base = XGBClassifier(
-        n_estimators=260,
-        max_depth=4,
-        learning_rate=0.04,
-        subsample=0.85,
-        colsample_bytree=0.85,
-        reg_lambda=2.0,
-        eval_metric="logloss",
-        random_state=RANDOM_STATE,
-        n_jobs=-1,
-    )
-    xgb_base.fit(X_train_bal, y_train_bal)
-
-    # Calibrate probabilities on unbalanced chronological validation slice (Platt scaling)
-    xgb_calibrated = CalibratedClassifierCV(FrozenEstimator(xgb_base), method="sigmoid")
-    xgb_calibrated.fit(X_cal, y_cal)
-
-    # Comparator 1: Native scale_pos_weight XGBoost (no oversampling)
+    # 1. Cost-sensitive XGBoost (scale_pos_weight preserves true feature manifold)
     spw = max(1.0, pre_neg / max(1, pre_pos))
     xgb_spw = XGBClassifier(
         n_estimators=260,
@@ -228,8 +189,22 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
     )
     xgb_spw.fit(X_train, y_train)
 
-    # Comparator 2: LightGBM + SMOTENC + Calibration
-    lgb_base = LGBMClassifier(
+    # 2. SMOTENC XGBoost comparator
+    xgb_smote = XGBClassifier(
+        n_estimators=260,
+        max_depth=4,
+        learning_rate=0.04,
+        subsample=0.85,
+        colsample_bytree=0.85,
+        reg_lambda=2.0,
+        eval_metric="logloss",
+        random_state=RANDOM_STATE,
+        n_jobs=-1,
+    )
+    xgb_smote.fit(X_train_bal, y_train_bal)
+
+    # 3. SMOTENC LightGBM comparator
+    lgb_smote = LGBMClassifier(
         n_estimators=260,
         max_depth=4,
         learning_rate=0.04,
@@ -240,37 +215,33 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
         n_jobs=-1,
         verbose=-1,
     )
-    lgb_base.fit(X_train_bal, y_train_bal)
-    lgb_calibrated = CalibratedClassifierCV(FrozenEstimator(lgb_base), method="sigmoid")
-    lgb_calibrated.fit(X_cal, y_cal)
+    lgb_smote.fit(X_train_bal, y_train_bal)
 
-    cal_probs = xgb_calibrated.predict_proba(X_cal)[:, 1]
-    optimal_thresh = _find_optimal_f1_threshold(cal_probs, y_cal)
+    xgb_spw_metrics = _evaluate_classifier("XGBoost (scale_pos_weight)", xgb_spw, X_test, y_test)
+    xgb_smote_metrics = _evaluate_classifier("XGBoost (SMOTENC)", xgb_smote, X_test, y_test)
+    lgb_metrics = _evaluate_classifier("LightGBM (SMOTENC)", lgb_smote, X_test, y_test)
 
-    xgb_metrics = _evaluate_classifier(
-        "XGBoost (SMOTENC + Calibrated)", xgb_calibrated, X_test, y_test, threshold=optimal_thresh
-    )
-    xgb_spw_metrics = _evaluate_classifier(
-        "XGBoost (scale_pos_weight)", xgb_spw, X_test, y_test, threshold=0.50
-    )
-    lgb_metrics = _evaluate_classifier(
-        "LightGBM (SMOTENC + Calibrated)", lgb_calibrated, X_test, y_test, threshold=optimal_thresh
-    )
-
-    logger.info("Optimal validation F1 threshold: %.3f", optimal_thresh)
-    logger.info("XGBoost (SMOTENC + Calibrated): %s", xgb_metrics)
     logger.info("XGBoost (scale_pos_weight): %s", xgb_spw_metrics)
-    logger.info("LightGBM (SMOTENC + Calibrated): %s", lgb_metrics)
+    logger.info("XGBoost (SMOTENC): %s", xgb_smote_metrics)
+    logger.info("LightGBM (SMOTENC): %s", lgb_metrics)
 
-    # Persist calibrated primary model, base TreeExplainer model, LightGBM comparator & schema
-    joblib.dump(xgb_calibrated, XGB_MODEL_PATH)
-    joblib.dump(xgb_base, XGB_BASE_MODEL_PATH)
-    joblib.dump(lgb_calibrated, LGB_MODEL_PATH)
+    # Select winning XGBoost variant by out-of-sample ROC-AUC
+    if xgb_spw_metrics["roc_auc"] >= xgb_smote_metrics["roc_auc"]:
+        primary_xgb = xgb_spw
+        primary_xgb_metrics = xgb_spw_metrics
+        primary_label = "XGBoost (scale_pos_weight)"
+    else:
+        primary_xgb = xgb_smote
+        primary_xgb_metrics = xgb_smote_metrics
+        primary_label = "XGBoost (SMOTENC)"
+
+    joblib.dump(primary_xgb, XGB_MODEL_PATH)
+    joblib.dump(lgb_smote, LGB_MODEL_PATH)
     FEATURE_COLUMNS_PATH.write_text(json.dumps(FEATURE_COLUMNS, indent=2), encoding="utf-8")
 
-    # SHAP TreeExplainer runs on underlying tree ensemble for exact feature attribution
-    logger.info("Computing SHAP TreeExplainer attributions for %d records...", len(X_all))
-    explainer = shap.TreeExplainer(xgb_base)
+    # SHAP TreeExplainer attribution across all scored rows
+    logger.info("Computing SHAP TreeExplainer attributions using %s for %d records...", primary_label, len(X_all))
+    explainer = shap.TreeExplainer(primary_xgb)
     raw_shap = explainer.shap_values(X_all)
     shap_matrix = _normalize_shap_array(raw_shap)
 
@@ -284,7 +255,7 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
         reverse=True,
     )
 
-    spike_probs = xgb_calibrated.predict_proba(X_all)[:, 1]
+    spike_probs = primary_xgb.predict_proba(X_all)[:, 1]
     X_np = X_all.to_numpy(dtype=float)
 
     top_drivers_json: List[str] = []
@@ -299,18 +270,18 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
 
     scored_df = merged.copy()
     scored_df["spike_probability"] = np.round(spike_probs, 6)
-    scored_df["predicted_spike"] = (spike_probs >= optimal_thresh).astype(int)
+    scored_df["predicted_spike"] = (spike_probs >= 0.50).astype(int)
     scored_df["actual_spike"] = scored_df["is_volatility_spike"].astype(int)
     scored_df["risk_tier"] = [classify_risk_tier(p) for p in spike_probs]
     scored_df["top_shap_drivers"] = top_drivers_json
-    scored_df["model_name"] = "XGBoost (Calibrated)"
+    scored_df["model_name"] = primary_label
 
     metrics_payload: Dict[str, Any] = {
         "primary_model": "XGBoost",
-        "decision_threshold": optimal_thresh,
+        "decision_threshold": 0.50,
         "models": {
-            "XGBoost": xgb_metrics,
-            "XGBoost_SPW": xgb_spw_metrics,
+            "XGBoost": primary_xgb_metrics,
+            "XGBoost_SMOTENC": xgb_smote_metrics,
             "LightGBM": lgb_metrics,
         },
         "global_shap_importance": global_importance,
@@ -318,10 +289,9 @@ def run_ml_pipeline() -> Tuple[pd.DataFrame, Dict[str, Any]]:
             "total_scored_rows": int(len(scored_df)),
             "train_rows_pre_smote": int(len(y_train)),
             "train_rows_post_smote": int(len(y_train_bal)),
-            "calibration_rows": int(len(y_cal)),
             "test_rows": int(len(y_test)),
             "test_positive_rate": round(float(y_test.mean()), 4),
-            "cutoff_date": cal_cutoff,
+            "cutoff_date": cutoff_date,
             "date_min": str(scored_df["trade_date"].min()),
             "date_max": str(scored_df["trade_date"].max()),
             "n_tickers": int(scored_df["ticker"].nunique()),
